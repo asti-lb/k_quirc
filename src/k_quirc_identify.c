@@ -2116,7 +2116,8 @@ static void jiggle_perspective(struct k_quirc *q, int index) {
   }
 }
 
-static int setup_qr_perspective(struct k_quirc *q, int index) {
+/* Fit the perspective through the capstone centres and qr->align. */
+static int perspective_only(struct k_quirc *q, int index) {
   struct quirc_grid *qr = &q->grids[index];
   float gs = (float)qr->grid_size;
 
@@ -2142,7 +2143,128 @@ static int setup_qr_perspective(struct k_quirc *q, int index) {
   if (!perspective_setup_direct(qr->c, img, mod))
     return 0;
 
+  return 1;
+}
+
+static int setup_qr_perspective(struct k_quirc *q, int index) {
+  if (!perspective_only(q, index))
+    return 0;
   jiggle_perspective(q, index);
+  return 1;
+}
+
+
+
+/* Alignment search window for k_quirc_refit_grid(), in modules around the
+ * affine estimate (perspective put it ~3.3 modules off on screen captures). */
+#define REFIT_SEARCH_MODULES 4
+
+/* Affine position of the alignment pattern from the capstone centres. */
+static void affine_alignment(struct k_quirc *q, int index) {
+  struct quirc_grid *qr = &q->grids[index];
+  const struct quirc_point *c0 = &q->capstones[qr->caps[0]].center;
+  const struct quirc_point *c1 = &q->capstones[qr->caps[1]].center;
+  const struct quirc_point *c2 = &q->capstones[qr->caps[2]].center;
+  float f = (qr->grid_size - 10.0f) / (qr->grid_size - 7.0f);
+  qr->align.x = (int)(c1->x + f * (c2->x - c1->x) + f * (c0->x - c1->x) + 0.5f);
+  qr->align.y = (int)(c1->y + f * (c2->y - c1->y) + f * (c0->y - c1->y) + 0.5f);
+}
+
+/* Best alignment position for the current grid size: candidates around an
+ * affine estimate from the capstone centres, whole modules first, then half
+ * modules around the best.  Returns the fitness, leaves qr->align set. */
+static int search_alignment(struct k_quirc *q, int index) {
+  struct quirc_grid *qr = &q->grids[index];
+  const struct quirc_point *c1 = &q->capstones[qr->caps[1]].center;
+  const struct quirc_point *c2 = &q->capstones[qr->caps[2]].center;
+  float gs = (float)qr->grid_size;
+  affine_alignment(q, index);
+  float ex = (float)qr->align.x, ey = (float)qr->align.y;
+  float dx = (float)(c2->x - c1->x), dy = (float)(c2->y - c1->y);
+  float mod = sqrtf(dx * dx + dy * dy) / (gs - 7.0f);
+  int best = INT32_MIN;
+  float bx = ex, by = ey;
+
+  for (int pass = 0; pass < 2; pass++) {
+    int range = pass ? 1 : REFIT_SEARCH_MODULES;
+    float step = pass ? 0.5f * mod : mod;
+    float cx = bx, cy = by;
+    for (int j = -range; j <= range; j++) {
+      for (int i = -range; i <= range; i++) {
+        if (pass && !i && !j)
+          continue;
+        qr->align.x = (int)(cx + i * step + 0.5f);
+        qr->align.y = (int)(cy + j * step + 0.5f);
+        if (!perspective_only(q, index))
+          continue;
+        int score = fitness_all(q, index, best);
+        if (score > best) {
+          best = score;
+          bx = (float)qr->align.x;
+          by = (float)qr->align.y;
+        }
+      }
+    }
+  }
+  qr->align.x = (int)bx;
+  qr->align.y = (int)by;
+  return best;
+}
+
+/* Timing rows and capstones only: these lie along the edges between the
+ * capstone centres, so they barely depend on where the alignment pattern
+ * is, and they decide the grid size.  Normalised to -1..1. */
+static float fitness_timing_norm(const struct k_quirc *q, int index) {
+  const struct quirc_grid *qr = &q->grids[index];
+  const float *c = qr->c;
+  int gs = qr->grid_size;
+  int score = fitness_timing(q, c, 7, 6, DIR_U, gs - 14) +
+              fitness_timing(q, c, 6, 7, DIR_V, gs - 14) +
+              fitness_capstone(q, c, 0, 0) + fitness_capstone(q, c, gs - 7, 0) +
+              fitness_capstone(q, c, 0, gs - 7);
+  /* five samples per cell, each +-1 */
+  return (float)score / (float)(5 * (2 * (gs - 14) + 3 * 49));
+}
+
+/* Re-fit a grid whose data failed ECC.  On bright screens the white bleeds
+ * into the black modules: the capstone rings look thin, so the size
+ * estimate from capstone size vs. distance is off by a version or two, and
+ * the alignment-pattern search locks onto a neighbouring module.  Pick the
+ * size whose timing rows fit best, then place the alignment pattern by
+ * fitness.  Returns 0 and leaves the grid unchanged if nothing fits. */
+int k_quirc_refit_grid(struct k_quirc *q, int index) {
+  static const int deltas[] = {0, -4, 4, -8, 8};
+  struct quirc_grid *qr = &q->grids[index];
+  struct quirc_grid saved = *qr;
+  float best_norm = -2.0f;
+  int best_size = 0;
+
+  for (size_t n = 0; n < sizeof(deltas) / sizeof(deltas[0]); n++) {
+    int gs = saved.grid_size + deltas[n];
+    if (gs < 25 || gs > 4 * QUIRC_MAX_VERSION + 17)
+      continue;
+    *qr = saved;
+    qr->grid_size = gs;
+    affine_alignment(q, index);
+    if (!perspective_only(q, index))
+      continue;
+    float norm = fitness_timing_norm(q, index);
+    if (norm > best_norm) {
+      best_norm = norm;
+      best_size = gs;
+    }
+  }
+
+  *qr = saved;
+  if (!best_size)
+    return 0;
+  qr->grid_size = best_size;
+  qr->align_region = -1;
+  if (search_alignment(q, index) == INT32_MIN ||
+      !setup_qr_perspective(q, index)) {
+    *qr = saved;
+    return 0;
+  }
   return 1;
 }
 

@@ -326,6 +326,7 @@ ALWAYS_INLINE void perspective_map(const float *c, float u, float v,
  * Identification module functions (k_quirc_identify.c)
  */
 void k_quirc_identify(struct k_quirc *q, bool find_inverted);
+int k_quirc_refit_grid(struct k_quirc *q, int index);
 int k_quirc_get_threshold_offset(void);
 void k_quirc_set_threshold_offset(int offset);
 int k_quirc_get_threshold_offset_for(const struct k_quirc *q);

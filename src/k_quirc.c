@@ -248,6 +248,19 @@ k_quirc_error_t k_quirc_decode(k_quirc_t *q, int index,
     }
   }
 
+  /* Still failing on a larger grid: re-fit size and alignment pattern once
+   * (see k_quirc_refit_grid) and decode again. */
+  if ((err == K_QUIRC_ERROR_DATA_ECC || err == K_QUIRC_ERROR_FORMAT_ECC) &&
+      q->grids[index].grid_size > 21) {
+    struct quirc_grid saved = q->grids[index];
+    if (k_quirc_refit_grid(q, index)) {
+      quirc_extract_internal(q, index, code);
+      err = quirc_decode_internal(code, data, ds);
+      if (err != K_QUIRC_SUCCESS)
+        q->grids[index] = saved;
+    }
+  }
+
   if (err == K_QUIRC_SUCCESS) {
     result->valid = true;
     result->data.version = data->version;
